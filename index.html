@@ -9,146 +9,231 @@
   body { margin: 0; font-family: system-ui, sans-serif; background: #1e1f22; color: #eee;
          display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 20px; }
   h1 { margin: 0; font-size: 22px; }
-  .linha { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+  .linha { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; align-items: center; }
   button, input { font-size: 16px; padding: 10px 14px; border-radius: 6px; border: none; }
   button { background: #5865f2; color: #fff; cursor: pointer; }
   button:hover { background: #4752c4; }
   button.parar { background: #da373c; }
-  input { width: 120px; text-transform: uppercase; text-align: center; }
-  #codigo { font-size: 32px; font-weight: bold; letter-spacing: 4px; color: #57f287; }
-  #status { color: #aaa; min-height: 1.2em; }
-  video { width: 100%; max-width: 1280px; background: #000; border-radius: 8px; display: none; }
+  input { width: 140px; }
+  #status { color: #aaa; min-height: 1.2em; text-align: center; }
+  #telas { width: 100%; display: grid; gap: 12px;
+           grid-template-columns: repeat(auto-fit, minmax(min(100%, 480px), 1fr)); }
+  figure { margin: 0; }
+  figcaption { padding: 6px 2px; font-weight: bold; }
+  video { width: 100%; max-height: 85vh; background: #000; border-radius: 8px; display: block; }
 </style>
 </head>
 <body>
 <h1>Transmitir tela</h1>
 
-<div class="linha" id="inicio">
-  <button id="btnTransmitir">Transmitir minha tela</button>
-  <span style="align-self:center">ou</span>
-  <input id="inputCodigo" placeholder="CÓDIGO" maxlength="6">
-  <button id="btnAssistir">Assistir</button>
+<div class="linha">
+  <label>Seu nome <input id="nome" maxlength="20"></label>
+  <button id="btnTela">Transmitir minha tela</button>
+  <button id="btnLink">Copiar link da sala</button>
+  <button id="btnSom" hidden>Ativar o som</button>
 </div>
 
-<div id="codigo"></div>
-<button id="btnLink" style="display:none">Copiar link</button>
-<div id="status"></div>
-<button id="btnParar" class="parar" style="display:none">Parar</button>
-<video id="video" autoplay playsinline controls></video>
+<div id="status" role="status">Conectando...</div>
+<div id="telas"></div>
 
 <script>
-const PREFIXO = 'transmitir-tela-lg-';
+// Sala fixa e sem dono: são VAGAS ids conhecidos (sala-1, sala-2...). Quem entra ocupa a primeira
+// vaga livre e liga para as outras, porque o servidor público do PeerJS não lista quem está online.
+// shortcut: cada um envia o vídeo para todos os outros; acima de ~5 pessoas assistindo, usar um servidor (SFU).
+const VAGAS = 8;
 const $ = id => document.getElementById(id);
-const status = t => $('status').textContent = t;
-let peer, stream;
 
-function gerarCodigo() {
+function gerarSala() {
   const letras = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  return Array.from({ length: 6 }, () => letras[Math.floor(Math.random() * letras.length)]).join('');
+  return Array.from(crypto.getRandomValues(new Uint8Array(10)), n => letras[n % 32]).join('');
+}
+// A sala vem do link; sem link, é a última usada neste navegador. Não pode ficar escrita aqui: o código é público.
+const doLink = location.hash.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 32);
+const sala = doLink.length >= 6 ? doLink : localStorage.sala || gerarSala();
+localStorage.sala = sala;
+history.replaceState(null, '', '#' + sala);
+window.onhashchange = () => location.reload();
+
+const sessao = crypto.randomUUID();
+const idDaVaga = n => `transmitir-tela-lg-${sala}-${n}`;
+const pessoas = new Map();   // id -> { nome, sessao, conn, call } (call: minha tela indo para a pessoa)
+const telas = new Map();     // id (ou 'eu') -> { figura, call }
+let peer, stream, vaga = 1, aviso = 'Conectando...';
+
+// ---- Interface ----
+const nomeDe = id => id === 'eu' ? 'Você' : pessoas.get(id)?.nome || 'Pessoa ' + id.split('-').pop();
+
+function atualizar() {
+  const nomes = [...pessoas.keys()].map(nomeDe);
+  $('status').textContent = aviso ||
+    (nomes.length ? 'Na sala: Você, ' + nomes.join(', ') : 'Só você na sala. Mande o link para seus amigos.');
+  for (const [id, t] of telas) t.figura.querySelector('figcaption').textContent = nomeDe(id);
+  $('btnTela').textContent = stream ? 'Parar de transmitir' : 'Transmitir minha tela';
+  $('btnTela').className = stream ? 'parar' : '';
 }
 
-// ---- Quem transmite ----
-$('btnTransmitir').onclick = async () => {
-  try {
-    stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30 }, audio: true });
-  } catch (e) {
-    status('Compartilhamento cancelado.');
-    return;
+function mostrarTela(id, s, call) {
+  let t = telas.get(id);
+  if (!t) {
+    const figura = document.createElement('figure');
+    figura.append(document.createElement('figcaption'), document.createElement('video'));
+    const v = figura.querySelector('video');
+    v.autoplay = v.playsInline = v.controls = true;
+    v.muted = id === 'eu';            // não ouvir o próprio áudio
+    v.ondblclick = () => document.fullscreenElement ? document.exitFullscreen() : v.requestFullscreen();
+    telas.set(id, t = { figura });
+    $('telas').append(figura);
   }
-  const codigo = gerarCodigo();
-  $('inicio').style.display = 'none';
-  $('btnParar').style.display = '';
-  $('video').srcObject = stream;
-  $('video').muted = true;            // não ouvir o próprio áudio
-  $('video').style.display = 'block';
-  status('Conectando...');
-
-  peer = new Peer(PREFIXO + codigo);
-  peer.on('open', () => {
-    $('codigo').textContent = codigo;
-    status('Passe o link (ou o código) para quem vai assistir. Espectadores: 0');
-    $('btnLink').style.display = '';
-  });
-  let espectadores = 0;
-  peer.on('connection', conn => {
-    conn.on('open', () => {
-      const call = peer.call(conn.peer, stream);
-      espectadores++;
-      status(`Passe o link (ou o código) para quem vai assistir. Espectadores: ${espectadores}`);
-      conn.on('close', () => {
-        espectadores--;
-        status(`Passe o link (ou o código) para quem vai assistir. Espectadores: ${espectadores}`);
-        call.close();
-      });
+  t.call = call;
+  const v = t.figura.querySelector('video');
+  if (v.srcObject !== s) {
+    v.srcObject = s;
+    v.play().catch(e => {
+      if (e.name !== 'NotAllowedError') return;
+      v.muted = true;                 // sem clique na página, o navegador só deixa tocar mudo
+      v.play();
+      $('btnSom').hidden = false;
     });
-  });
-  peer.on('error', e => status('Erro: ' + e.type));
-  stream.getVideoTracks()[0].onended = parar;   // botão "Parar compartilhamento" do navegador
-};
+  }
+  atualizar();
+}
 
-// ---- Quem assiste ----
-$('btnAssistir').onclick = () => {
-  const codigo = $('inputCodigo').value.trim().toUpperCase();
-  if (codigo.length !== 6) { status('Digite o código de 6 letras.'); return; }
-  $('inicio').style.display = 'none';
-  $('btnParar').style.display = '';
-  status('Conectando...');
+function tirarTela(id) {
+  telas.get(id)?.figura.remove();
+  telas.delete(id);
+  atualizar();
+}
 
-  peer = new Peer();
-  peer.on('open', () => {
-    const conn = peer.connect(PREFIXO + codigo);
-    conn.on('open', () => status('Conectado, esperando a imagem...'));
-    conn.on('close', () => status('A transmissão terminou.'));
-  });
-  peer.on('call', call => {
+// ---- Sala ----
+function entrar() {
+  const p = peer = new Peer(idDaVaga(vaga));
+  p.on('open', () => { aviso = ''; atualizar(); ligarParaTodos(); });
+  p.on('connection', receber);
+  p.on('call', call => {
+    call.on('stream', s => mostrarTela(call.peer, s, call));
+    call.on('close', () => { if (telas.get(call.peer)?.call === call) tirarTela(call.peer); });
     call.answer();
-    call.on('stream', s => {
-      const v = $('video');
-      v.srcObject = s;
-      v.style.display = 'block';
-      v.play().then(() => {
-        status('Assistindo. Clique duas vezes no vídeo para tela cheia.');
-      }).catch(() => {
-        // Navegador bloqueia som automático quando a página abriu pelo link: começa mudo
-        v.muted = true;
-        v.play();
-        status('Assistindo sem som: clique no vídeo para ativar o som.');
-        v.addEventListener('click', () => {
-          v.muted = false;
-          status('Assistindo. Clique duas vezes no vídeo para tela cheia.');
-        }, { once: true });
-      });
-    });
   });
-  peer.on('error', e => status(e.type === 'peer-unavailable' ? 'Código não encontrado.' : 'Erro: ' + e.type));
-};
+  p.on('error', e => {
+    if (e.type !== 'unavailable-id') return;   // vaga vazia é normal; queda de rede cai em 'disconnected' ou 'close'
+    peer = null;
+    p.destroy();
+    vaga = vaga % VAGAS + 1;
+    if (vaga === 1) { aviso = 'Sala cheia. Tentando de novo...'; atualizar(); }
+    setTimeout(entrar, vaga === 1 ? 15000 : 0);
+  });
+  p.on('disconnected', () => {
+    if (p !== peer) return;
+    aviso = 'Sem conexão com o servidor. Reconectando...';
+    atualizar();
+    setTimeout(() => { if (p === peer && p.disconnected && !p.destroyed) p.reconnect(); }, 3000);
+  });
+  p.on('close', () => { if (p === peer) setTimeout(entrar, 3000); });
+}
 
-$('inputCodigo').onkeydown = e => { if (e.key === 'Enter') $('btnAssistir').click(); };
-$('video').ondblclick = () => document.fullscreenElement ? document.exitFullscreen() : $('video').requestFullscreen();
+function ligar(id) {
+  if (!peer?.open || id === peer.id || pessoas.has(id)) return;
+  const conn = peer.connect(id);
+  receber(conn);
+  setTimeout(() => { if (!conn.open) conn.close(); }, 15000);   // vaga vazia: solta a conexão pendurada
+}
+function ligarParaTodos() {
+  for (let n = 1; n <= VAGAS; n++) ligar(idDaVaga(n));
+  for (const id of pessoas.keys()) enviarTela(id);   // começou a transmitir enquanto reconectava
+}
+setInterval(ligarParaTodos, 60000);   // refaz ligações que falharam
+
+const apresentar = conn => conn.send({ sessao, nome: $('nome').value.trim() });
+
+function receber(conn) {
+  const id = conn.peer;
+  conn.on('open', () => apresentar(conn));
+  conn.on('data', d => {
+    const nome = String(d?.nome ?? '').slice(0, 20);
+    const atual = pessoas.get(id);
+    if (atual?.sessao === d?.sessao && atual) { atual.nome = nome; return atualizar(); }
+    if (atual) sair(id);                                  // recarregou a página e voltou na mesma vaga
+    for (const [outro, p] of pessoas) if (p.sessao === d?.sessao) sair(outro);   // caiu e voltou em outra vaga
+    pessoas.set(id, { nome, sessao: d?.sessao, conn });
+    enviarTela(id);
+    atualizar();
+  });
+  conn.on('close', () => {
+    if (pessoas.get(id)?.conn !== conn) return;
+    sair(id);
+    setTimeout(ligar, 5000, id);                          // se foi só a rede, volta sozinho
+  });
+}
+
+function sair(id) {
+  const p = pessoas.get(id);
+  pessoas.delete(id);
+  p.call?.close();
+  p.conn.close();
+  tirarTela(id);
+}
+
+// ---- Minha tela ----
+function enviarTela(id) {
+  const p = pessoas.get(id);
+  if (!stream || !p || p.call || !peer?.open) return;
+  const call = p.call = peer.call(id, stream);
+  call.on('close', () => {
+    if (p.call !== call) return;
+    p.call = null;
+    setTimeout(enviarTela, 5000, id);
+  });
+}
 
 function parar() {
-  if (stream) stream.getTracks().forEach(t => t.stop());
-  if (peer) peer.destroy();
-  location.reload();
+  stream.getTracks().forEach(t => t.stop());
+  stream = null;
+  for (const p of pessoas.values()) {
+    const call = p.call;
+    p.call = null;
+    call?.close();
+  }
+  tirarTela('eu');
 }
-$('btnParar').onclick = parar;
+
+$('btnTela').onclick = async () => {
+  if (stream) return parar();
+  try {
+    // restrictOwnAudio: não devolve aos amigos o som das telas deles que toca nesta página
+    stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30 }, audio: { restrictOwnAudio: true } });
+  } catch {
+    return;   // cancelou a escolha da tela
+  }
+  stream.getVideoTracks()[0].onended = parar;   // botão "Parar compartilhamento" do navegador
+  mostrarTela('eu', stream);
+  for (const id of pessoas.keys()) enviarTela(id);
+};
+if (!navigator.mediaDevices?.getDisplayMedia) $('btnTela').hidden = true;   // celular só assiste
+
+$('btnSom').onclick = () => {
+  for (const [id, t] of telas) if (id !== 'eu') t.figura.querySelector('video').muted = false;
+  $('btnSom').hidden = true;
+};
+
+$('nome').value = localStorage.nome || '';
+$('nome').onchange = () => {
+  localStorage.nome = $('nome').value.trim();
+  for (const p of pessoas.values()) apresentar(p.conn);
+};
 
 $('btnLink').onclick = async () => {
-  const link = 'https://lucasgirelli.github.io/transmitir-tela/#' + $('codigo').textContent;
+  const link = 'https://lucasgirelli.github.io/transmitir-tela/#' + sala;
   try {
     await navigator.clipboard.writeText(link);
     $('btnLink').textContent = 'Link copiado!';
   } catch {
     prompt('Copie o link:', link);
   }
-  setTimeout(() => $('btnLink').textContent = 'Copiar link', 2000);
+  setTimeout(() => $('btnLink').textContent = 'Copiar link da sala', 2000);
 };
 
-// Abriu pelo link (…#ABC123): já começa a assistir
-if (location.hash.length > 1) {
-  $('inputCodigo').value = location.hash.slice(1);
-  $('btnAssistir').click();
-}
+window.onpagehide = () => peer?.destroy();   // avisa os outros e libera a vaga na hora
+entrar();
 </script>
 </body>
 </html>
